@@ -3,6 +3,14 @@
 
 namespace basalt::dense {
 
+namespace {
+struct PromptStageScope {
+    Model& m;
+    cudaStream_t st;
+    ~PromptStageScope() { m.prompt_stage.end(m, st); }
+};
+}  // namespace
+
 Result Session::prefill_chunk(const model::PrefillRequest& r) {
     if (r.n_tokens == 0) return {};
     const core::OnDevice on(m_.dev);   // the read may run on a worker thread (beside other sessions' windows)
@@ -35,8 +43,10 @@ Result Session::prefill_chunk(const model::PrefillRequest& r) {
         }
     } on_prompt{st_, m_, st_.stream, ps};
     st_.stream = ps;
-    std::vector<int32_t> pos3;
     if (std::string e; !m_.ensure_chunk(e)) return fail(e);   // sets m_.chunk
+    if (std::string berr; !m_.prompt_stage.begin(m_, st_.stream, berr)) return fail(berr);
+    PromptStageScope stage_scope{m_, st_.stream};
+    std::vector<int32_t> pos3;
     for (int at = 0; at < r.n_tokens;) {
         // the canonical chunk grid: a chunk ends at the next multiple of the chunk of the absolute position, or at the end of
         // the read, so a prompt's chunks are the same however its reads are cut (a resumed read, a batch admission's)
@@ -89,6 +99,8 @@ Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t pos, m
     const bool grid = nx > 0 && ny > 0 && (int64_t) nx * ny == n_rows;
     std::vector<int32_t> pos3;
     if (std::string e; !m_.ensure_chunk(e)) return fail(e);   // sets m_.chunk
+    if (std::string berr; !m_.prompt_stage.begin(m_, st_.stream, berr)) return fail(berr);
+    PromptStageScope stage_scope{m_, st_.stream};
     for (int at = 0; at < n_rows;) {
         const int n = std::min(m_.chunk, n_rows - at);
         pos3.resize((size_t) n * 3);

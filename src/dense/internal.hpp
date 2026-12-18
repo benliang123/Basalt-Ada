@@ -1,7 +1,9 @@
 // src/dense/internal.hpp - the dense stack's model, session state and forward passes (see basalt/dense/model.hpp).
 #pragma once
 
+#include "basalt/core/expert_tier.hpp"
 #include "basalt/core/pooled_kv.hpp"
+#include "basalt/core/tier_experts.hpp"
 #include "basalt/dense/model.hpp"
 #include "basalt/kernels/window_gemm.hpp"
 #include "basalt/model/batch_driver.hpp"
@@ -160,6 +162,36 @@ struct SplitHand {
     size_t first_tap = 0;          ///< the first of them among the drafter's target layers
 };
 
+/// Double-buffered H2D staging for off-card routed experts during prompt chunks.
+struct PromptTierStage {
+    struct Staged {
+        int k = 0;
+        const uint8_t* host = nullptr;
+        size_t bytes = 0;
+    };
+    cudaStream_t copy = nullptr;
+    cudaEvent_t copied[2] = {};
+    cudaEvent_t done[2] = {};
+    unsigned long long* tabs = nullptr;
+    uint8_t* staging = nullptr;
+    int n_layers = 0, n_expert = 0, stage_n = 0;
+    uint64_t slot = 0;
+    bool began = false;
+    std::vector<std::vector<Staged>> ram;
+
+    bool init(int layers, int experts, std::string& err);
+    void destroy();
+    bool begin(Model& m, cudaStream_t st, std::string& err);
+    void start_chunk();
+    void wait_layer(int l, cudaStream_t st);
+    void release_layer(int l, int total_layers, cudaStream_t st);
+    const unsigned long long* layer_blobs(int l, int experts) const;
+    void end(Model& m, cudaStream_t st);
+
+private:
+    void issue(int l);
+};
+
 class Model {
 public:
     Geometry g;
@@ -223,6 +255,9 @@ public:
     SplitHand* hand = nullptr;                   // the layer split's decode hand-off, on both cards' models (null: none)
     Model* split_model = nullptr;                // the split's second card's model, and its CUDA device
     int split_dev = -1;
+    std::unique_ptr<core::TierExperts> tier_experts;
+    PromptTierStage prompt_stage;
+    bool experts_off() const { return tier_experts && tier_experts->off_card(); }
     int dev = 0;                                 // the CUDA device this card's weights live on
     int home = 0;                                // the device of the card that holds layer 0; later cards' products plan as it
     ~Model();
@@ -280,6 +315,8 @@ struct SessionState {
     int64_t rope_delta = 0;                      // rope position - cell index for the next text token
     cudaGraphExec_t wg[2][kWindow + 1] = {};     // the decode window of T rows, captured once per T and state buffer
     cudaGraphExec_t tree_wg[2][kWindow + 1] = {}; // same for UBTree tree-verify windows
+    bool wg_seen[2][kWindow + 1] = {};           // first-run guard when experts are off card (run direct once before capture)
+    bool tree_wg_seen[2][kWindow + 1] = {};
     cudaGraphExec_t bd_wg[2] = {};               // single-session block_draft graph ([0] linear, [1] UBTree)
     cudaGraphExec_t bctx_wg[kWindow + 1] = {};   // block_ctx_window graph per row count n
     cudaGraphExec_t mtp_wg[kWindow] = {};        // the drafter chain's step k (one row), captured on its first run

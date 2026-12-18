@@ -50,7 +50,7 @@ void window_body(Model& m, SessionState& st, int T, int64_t pos, const kernels::
             win_attn(m, L, st.kc[(size_t) ai], st.vc[(size_t) ai], T, pos, s, st.kq[(size_t) ai], st.far_kv[(size_t) ai],
                      tree ? tree->mask : nullptr);
         }
-        win_ffn(m, L, T, s);
+        win_ffn(m, L, il, T, s);
     }, s);
     if (m.lb > 0) return;   // the second card of a split has no head
     const bool need_xn = st.hid != nullptr || !on_wg(w.head.type);
@@ -92,7 +92,14 @@ bool launch_window(Model& m, SessionState& st, const int32_t* tokens, int T, int
     // other card's inside its graph: it is captured first and only its graph runs, so no kernel loads lazily (which waits for
     // the card to idle) while a wait holds the card.
     const bool split = m.hand != nullptr;
-    if (!split) {
+    if (m.experts_off()) {
+        bool& seen = (tree ? st.tree_wg_seen : st.wg_seen)[st.gdn != st.gdn_first ? 1 : 0][T];
+        if (!seen) {
+            seen = true;
+            window_body(m, st, T, pos, tree);
+            return cuda_ok("dense window", err);
+        }
+    } else if (!split) {
         window_body(m, st, T, pos, tree);
         if (!cuda_ok("dense window", err)) return false;
     }
@@ -108,7 +115,7 @@ bool launch_window(Model& m, SessionState& st, const int32_t* tokens, int T, int
         return cuda_fail("dense window capture", ei);
     }
     cudaGraphDestroy(graph);
-    if (split) {
+    if (split || m.experts_off()) {
         if (const cudaError_t e = core::window_sync::timed_graph_launch(wg, s); e != cudaSuccess) return cuda_fail("dense window graph", e);
     }
     return cuda_ok("dense window", err);
@@ -124,7 +131,19 @@ bool forward_window(Model& m, SessionState& st, const int32_t* tokens, int T, in
         const core::OnDevice on(m.split_dev);
         if (!forward_window(*m.split_model, *st.peer, nullptr, T, pos, pos3, err, tree)) return false;
     }
-    return launch_window(m, st, tokens, T, pos, pos3, err, tree);
+    if (m.tier_experts && !m.tier_experts->begin_window(st.stream, err)) return false;
+    const bool ok = launch_window(m, st, tokens, T, pos, pos3, err, tree);
+    if (m.tier_experts) {
+        if (ok) {
+            m.tier_experts->issue_copies();
+            m.tier_experts->end_window(T, st.stream);
+        }
+        if (std::string terr; m.tier_experts->failed(terr)) {
+            if (ok) err = terr;
+            return false;
+        }
+    }
+    return ok;
 }
 
 }  // namespace basalt::dense

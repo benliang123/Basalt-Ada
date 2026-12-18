@@ -50,7 +50,7 @@ struct DecRecArgs {
     // nk = 0: every head, the layer's own layout.
     int k0 = 0, nk = 0;
     float* qkv_out = nullptr;
-    // state_out (dec_gdn_rec, nk = 0): the state and conv history after all T rows, laid out as `state` (which is not
+    // state_out (dec_gdn_rec / dec_gdn_rec_split, nk = 0): the state and conv history after all T rows, laid out as `state` (which is not
     // written) - the commit of all T rows, bitwise, without its pass
     float* state_out = nullptr;
     // a segmented batch call (dec_gdn_rec_seg_split): a segment of one row writes the state after it back into its

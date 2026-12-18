@@ -61,7 +61,7 @@ void chunk_layers(Model& m, SessionState& st, int T, int64_t pos, int l0, int l1
             if (!unread) prefetch_from(il + 1);
         }
         if (unread) break;
-        chunk_ffn(m, L, T, s);
+        chunk_ffn(m, L, il, T, s, last_read ? g.n_layers : g.n_layers - 1);
         if (taps && next_target < taps->target_layers.size() && taps->target_layers[next_target] == il)
             chunk_tap(m, st, T, *taps, next_target++);
     }
@@ -146,6 +146,7 @@ bool forward_chunk(Model& m, SessionState& st, const int32_t* tokens, const floa
     if (m.split) return split_chunk(m, st, tokens, rows, T, pos, pos3, err);
     if (!m.ensure_chunk(err)) return false;
     chunk_start(m, st, tokens, rows, T, pos3);
+    if (m.tier_experts) m.prompt_stage.start_chunk();
     const BlockDrafter* taps = m.o.drafter == Drafter::Block ? &m.w.dflash : nullptr;
     if (!paced) {
         chunk_layers(m, st, T, pos, 0, m.g.n_layers, taps);

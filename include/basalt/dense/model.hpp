@@ -23,12 +23,19 @@
 #include <string>
 #include <vector>
 
+namespace basalt::core {
+class ExpertTier;
+class TierExperts;
+}  // namespace basalt::core
+
 namespace basalt::dense {
 
 // the most rows a batch window (several sessions' windows) holds: two of the window products' groups (wgemm::kRows), so
 // many sessions' windows share one read of the weights; a start holds window_rows(sessions) of them
 constexpr int kBatch = 128;
 constexpr int kWindow = 32;   // rows one session's decode window holds
+constexpr int kTierMaxRows = 16;     // decode/batch window cap when routed experts spill off the card
+constexpr int kTierMaxPairs = 128;   // max (row, slot) pairs per window when routed experts spill off the card
 /// The rows a batch window of `sessions` sessions holds (model::batch_window_rows): every session's window side by side, at
 /// most kBatch, in whole groups of the window products.
 constexpr int window_rows(int sessions) {
@@ -162,7 +169,14 @@ struct Options {
     int layer_begin = 0, layer_end = 0;
     core::FileRange mmproj;             ///< the vision projector (vision/mmproj)
     std::string arch;                   ///< the architecture name, for messages
+    core::ExpertTier* expert_tier = nullptr;   ///< optional routed-expert tier for main layers (offloading to RAM)
+    float* expert_tier_rows = nullptr;         ///< mapped host rows [kTierMaxPairs][n_embd] for CPU-computed experts
+    int expert_stage_experts = 0;              ///< max off-card experts per layer staged for prompt chunks
+    uint64_t expert_stage_slot = 0;            ///< 256-byte aligned staging slot size
+    uint64_t expert_blob_bytes = 0;            ///< unaligned expert blob bytes for H2D staging copies
 };
+/// Device bytes reserved for double-buffered prompt staging of off-card experts (0 when none).
+uint64_t expert_staging_bytes(const Options& o);
 
 class Model;
 void destroy(Model* m);
@@ -254,6 +268,8 @@ int64_t mtp_head_rows(int head_type, int64_t head_rows, int64_t n_vocab);
 /// Device bytes a one-card start of `o` holds beside its weights and its sessions: the decode windows' arena, the prompt
 /// workspaces of a full chunk, the routed experts' scratch, and the prompt copies of streamed or NVFP4 cells.
 uint64_t start_scratch_bytes(const Geometry& g, const Options& o, const BlockDrafter& bd);
+/// Device bytes the prompt chunk workspace arena takes.
+uint64_t chunk_scratch_bytes(const Geometry& g);
 /// What a two-card layer split divides for `o` (its sessions, context and drafter): per layer its weights (`layer_weights`)
 /// and every slot's cells and state there; per card what it holds whatever its layers: the main card `main_weights` (head,
 /// norms, drafter), the shared scratch, each slot's rest and the hand-off buffers, the second card its scratch and landing

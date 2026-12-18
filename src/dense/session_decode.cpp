@@ -5,11 +5,13 @@
 namespace basalt::dense {
 
 Result Session::decode_window(const model::DecodeRequest& r) {
-    if (r.n_tokens < 1 || r.n_tokens > kWindow) return fail(m_.o.arch + ": a decode window of " + std::to_string(r.n_tokens) + " rows");
+    const int max_t = m_.experts_off() ? kTierMaxRows : kWindow;
+    if (r.n_tokens < 1 || r.n_tokens > max_t) return fail(m_.o.arch + ": a decode window of " + std::to_string(r.n_tokens) + " rows");
     if (r.pos + r.n_tokens > m_.o.max_context) return fail(m_.o.arch + ": the window passes the context");
     if (Result b = kv_back(r.pos + r.n_tokens); !b.ok()) return b;
     if (Result s = settle(r.pos); !s.ok()) return s;
     const int T = r.n_tokens;
+    if (g_.moe_experts > 0) lookups_ += (int64_t) T * g_.moe_used * g_.n_layers;
     const bool use_tree = has_tree_ && r.tree_accepted != nullptr && T >= 2 && T <= h_dtree_.n_nodes && r.tokens[0] == h_dtree_.tokens[0];
     bool branch_tree = false;
     if (use_tree)
@@ -170,12 +172,14 @@ Result Session::decode_window(const model::DecodeRequest& r) {
 // the dense stack's products are compute-bound past a few rows: from kOneRowSlots slots a round takes one row a slot
 // (no drafts, and a one-row window writes its state in place, so no state commit either)
 int Session::round_rows(int slots) const {
+    if (m_.experts_off()) return kTierMaxRows;
     if (g_.moe_experts == 0) return slots >= kOneRowSlots ? slots : kRoundRows;
     return std::min(m_.rows, std::max(kRoundRows, 2 * slots));   // past 32 slots two rows a slot (a draft each)
 }
 
 bool Session::batch_reserve(const model::DecodeRequest& r, std::string& err) {
-    if (r.n_tokens < 1 || r.n_tokens > kWindow) {
+    const int max_t = m_.experts_off() ? kTierMaxRows : kWindow;
+    if (r.n_tokens < 1 || r.n_tokens > max_t) {
         err = "a decode window of " + std::to_string(r.n_tokens) + " rows";
         return false;
     }
@@ -238,6 +242,8 @@ bool Session::batch_stage(const model::BatchView& v, model::GraphLru<core::Captu
         if (se.drafter_)
             cudaMemcpyAsync(se.st_.win_tok, v.reqs[i].tokens, (size_t) v.reqs[i].n_tokens * sizeof(int32_t), cudaMemcpyHostToDevice, v.stream);
     }
+    if (m_.tier_experts && !m_.tier_experts->begin_window(v.stream, err)) return false;
+    if (g_.moe_experts > 0) lookups_ += (int64_t) v.w.rows * g_.moe_used * g_.n_layers;
     if (m_.split) return true;   // forward_batch stages both cards
     std::vector<BatchSeg> segs;
     std::vector<int32_t> pos3;
@@ -257,6 +263,10 @@ bool Session::batch_forward(const model::BatchView& v, std::string& err) {
 }
 
 void Session::batch_take(const model::BatchView& v, int i) {
+    if (m_.tier_experts && i == 0) {
+        m_.tier_experts->issue_copies();
+        m_.tier_experts->end_window(v.w.rows, v.stream);
+    }
     const model::DecodeRequest& r = v.reqs[i];
     const model::BatchWindow::Seg& sg = v.w.segs[(size_t) i];
     const WindowScratch& b = m_.ws;
@@ -355,6 +365,14 @@ const int32_t* Session::batch_draw(const model::BatchView& v, int i, std::string
     return h_picks_ + (T - v.head[i]);   // the driver reads the window's last head[i] rows
 }
 
+bool Session::batch_end(std::optional<cudaError_t> synced) {
+    if (m_.tier_experts) {
+        std::string e;
+        if (m_.tier_experts->failed(e)) return false;
+    }
+    return synced == cudaSuccess;
+}
+
 Result Session::resample_row(int row, const uint32_t* allow_mask, const float* bias, int32_t& token) {
     if (row < 0 || row >= kWindow) return fail("resample_row: row out of range");
     std::string e;
@@ -390,6 +408,7 @@ Result Session::copy_logits(int row, float* out) {
 // The weights as the server's map: each layer's pack bytes, at home on the card that runs it (the main card's VRAM, or a
 // later card of the layer split as a peer). The dense stack keeps no layer in RAM (host_weight_bytes=0).
 bool Session::weight_map(int64_t& total, std::vector<uint8_t>& homes, std::vector<uint32_t>& routed) {
+    if (m_.o.expert_tier != nullptr) return false;
     const std::vector<uint64_t>& bytes = m_.o.layer_bytes;
     if (bytes.empty()) return false;
     std::vector<uint8_t> home(bytes.size(), (uint8_t) core::ExpertHome::Vram);
@@ -402,8 +421,27 @@ bool Session::weight_map(int64_t& total, std::vector<uint8_t>& homes, std::vecto
     return true;
 }
 
+Session::ExpertCounts Session::expert_counts() const {
+    const core::ExpertTier* t = m_.o.expert_tier;
+    if (t && m_.experts_off()) return {t->hits(), t->lookups(), t->offloaded(), t->file_lookups()};
+    return {lookups_, lookups_, 0, 0};
+}
+
+std::vector<Session::CardExperts> Session::experts_by_card() const {
+    core::ExpertTier* const t = m_.o.expert_tier;
+    return t ? core::tier_cards({&t, 1}) : std::vector<CardExperts>{};
+}
+
+bool Session::expert_map(int64_t& total, std::vector<uint8_t>& homes, std::vector<uint32_t>& routed) {
+    core::ExpertTier* const t = m_.o.expert_tier;
+    return t && core::tier_map({&t, 1}, total, homes, routed);
+}
+
 std::string Session::info_words() const {
     const std::string kv = m_.o.kv_k8v5 ? "kv=k8v5" : m_.o.kv_fp4 ? "kv=nvfp4" : m_.o.kv_int8 ? "kv=int8" : "kv=fp16";
+    if (core::ExpertTier* const t = m_.o.expert_tier) {
+        return core::tier_info_words({&t, 1}, kv) + (block_ ? " drafter=block" : drafter_ ? " drafter=mtp" : "");
+    }
     // a dense model has no routed experts, so none can sit on the SSD (the community check reads this)
     // host_weight_bytes: model weights held in host RAM, none for the dense stack (the community check refuses a row if
     // any). gpu_weight_bytes is what the load log calls "GiB on the GPU". The token embedding and the --vision dynamic encoder wait in host RAM by design and are told apart.

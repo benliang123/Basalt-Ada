@@ -179,17 +179,31 @@ size_t chunk_bytes(const Geometry& g, size_t T = kChunk) {
 }  // namespace
 
 bool attach_drafter(Model& m, std::string& err) {
-    if (m.drafter_steps.empty()) return true;
-    void* tmp = nullptr;
-    bool ok = m.drafter_tmp == 0 || cudaMalloc(&tmp, m.drafter_tmp) == cudaSuccess;
-    for (const auto& step : m.drafter_steps) ok = ok && step(tmp);
-    if (tmp) cudaFree(tmp);
-    m.drafter_steps.clear();
-    if (!ok || cudaDeviceSynchronize() != cudaSuccess) {
-        err = m.o.arch + ": laying out the block drafter for decode windows failed";
-        return false;
+    if (!m.drafter_steps.empty()) {
+        void* tmp = nullptr;
+        bool ok = m.drafter_tmp == 0 || cudaMalloc(&tmp, m.drafter_tmp) == cudaSuccess;
+        for (const auto& step : m.drafter_steps) ok = ok && step(tmp);
+        if (tmp) cudaFree(tmp);
+        m.drafter_steps.clear();
+        if (!ok || cudaDeviceSynchronize() != cudaSuccess) {
+            err = m.o.arch + ": laying out the block drafter for decode windows failed";
+            return false;
+        }
+    }
+    if (m.o.expert_tier != nullptr) {
+        const core::TierExpertsConfig cfg{"basalt " + m.o.arch, m.o.arch, m.g.n_layers, m.g.moe_experts, m.g.moe_used,
+                                          m.g.n_embd, kTierMaxRows, kTierMaxPairs, m.o.expert_stage_experts > 0};
+        m.tier_experts = core::TierExperts::make(cfg, *m.o.expert_tier, m.o.expert_tier_rows, err);
+        if (!m.tier_experts) return false;
+        for (int il = 0; il < m.g.n_layers; ++il)
+            m.w.layers[(size_t) il].expert_blobs = m.wd.layers[(size_t) il].expert_blobs = m.tier_experts->tab(il);
+        if (!m.prompt_stage.init(m.g.n_layers, m.g.moe_experts, err)) return false;
     }
     return true;
+}
+
+uint64_t expert_staging_bytes(const Options& o) {
+    return o.expert_stage_experts > 0 ? 2 * (uint64_t) o.expert_stage_experts * o.expert_stage_slot + 4096 : 0;
 }
 
 namespace {
@@ -262,6 +276,8 @@ model::SplitSpec split_spec(const Geometry& g, const Options& o, const BlockDraf
 }
 
 Model::~Model() {
+    prompt_stage.destroy();
+    tier_experts.reset();
     if (pre_stream) cudaStreamDestroy(pre_stream);
     if (clear_stream) cudaStreamDestroy(clear_stream);
     if (pre_in) cudaEventDestroy(pre_in);
@@ -507,6 +523,8 @@ uint64_t start_scratch_bytes(const Geometry& g, const Options& o, const BlockDra
     return b;
 }
 
+uint64_t chunk_scratch_bytes(const Geometry& g) { return core::cuda_malloc_bytes(chunk_bytes(g)); }
+
 uint64_t q8_planes_bytes(int type, int64_t rows, int64_t cols) {
     return type == 8 && cols % 256 == 0 && rows > 0 ? (uint64_t) rows * (uint64_t) cols / 32 * 34 : 0;
 }
@@ -520,10 +538,19 @@ namespace {
 // left past the reserve, the prompt workspaces still to be placed, and a spare for what the engine allocates later: the
 // batch windows' graphs, the image encoder's per-request buffers)
 uint64_t pool_position_bytes(const Model& m) { return position_bytes(m.g, m.o); }
+uint64_t net_expert_staging_bytes(const Model& m) {
+    const uint64_t need = expert_staging_bytes(m.o);
+    if (need == 0 || !m.o.expert_tier) return 0;
+    const int64_t homes = m.o.expert_tier->main_card_homes();
+    if (homes <= 0) return need;
+    const int64_t ext_slots = std::max<int64_t>(0, m.o.expert_tier->slots() - (int64_t) m.g.n_layers * homes);
+    const uint64_t ext_bytes = (uint64_t) ext_slots * m.o.expert_stage_slot;
+    return need > ext_bytes ? need - ext_bytes : 0;
+}
 uint64_t pool_room(const Model& m, uint64_t reserve) {
     size_t free_b = 0, total_b = 0;
     core::gpu_mem_info(&free_b, &total_b);
-    const uint64_t spare = reserve + pool_spare_bytes(m.o) + (m.chunk_ready ? 0 : chunk_bytes(m.g));
+    const uint64_t spare = reserve + pool_spare_bytes(m.o) + (m.chunk_ready ? 0 : chunk_bytes(m.g)) + net_expert_staging_bytes(m);
     return free_b > spare ? free_b - spare : 0;
 }
 }  // namespace

@@ -108,11 +108,13 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     const bool mtp = o.drafter == dense::Drafter::Mtp;
     uint64_t copies = 0;   // the forms make_model adds once the start's checks below have passed
     if (moe) {
-        // every routed expert on the card, in one allocation (plan_experts), and each layer's table of their addresses
-        const uint64_t layer = (uint64_t) kernels::moe::blob_bytes(g.n_embd, g.moe_ff) * (uint64_t) g.moe_experts;
-        const uint64_t layers = (uint64_t) g.n_layers + (mtp ? 1 : 0);
-        c.weights += core::cuda_malloc_bytes(layer * layers);
-        copies += layers * core::cuda_malloc_bytes((uint64_t) g.moe_experts * 8);
+        // only the single MTP drafter layer stays in c.weights; the 40 main layers are placed by ExpertTier
+        const uint64_t blob = (uint64_t) kernels::moe::blob_bytes(g.n_embd, g.moe_ff);
+        const uint64_t layer = blob * (uint64_t) g.moe_experts;
+        if (mtp) c.weights += core::cuda_malloc_bytes(layer);
+        copies += (mtp ? core::cuda_malloc_bytes((uint64_t) g.moe_experts * 8) : 0) +
+                  2 * core::cuda_malloc_bytes((uint64_t) g.n_layers * g.moe_experts * 8) +
+                  core::cuda_malloc_bytes((uint64_t) g.n_layers * dense::kTierMaxPairs * 4);
         // the decode windows' Q8_0 planes copies of the layers' projections (decode_planes)
         for (const TensorInfo& t : gg.tensors()) {
             const bool stack = t.name.starts_with("blk.") || (mtp && t.name.starts_with("mtp."));
@@ -150,29 +152,73 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     c.kv = o.kv_pool ? 0 : (uint64_t) o.sessions * full_s;   // the pool maps a conversation's pages as it grows
     if (const uint64_t host_b = dense::session_host_bytes(g, o.max_context, o.kv_format(), o.kv_resident))
         p.host.pinned += (uint64_t) o.sessions * host_b;
-    // plan_load's check: the sessions against what the weights leave, past the reserve and a margin
     const uint64_t loaded = c.weights, after_weights = c.free > loaded ? c.free - loaded : 0;
     c.weights += copies;
-    const uint64_t need_b = dense::shared_bytes(g, o.max_context, o.sessions, o.kv_format(), o.kv_resident) +
-                            (o.kv_pool ? full_s : (uint64_t) o.sessions * full_s);
-    if (loaded + reserve > c.free) {
-        p.why = "qwen35: out of device memory for " + std::to_string((unsigned long long) (loaded >> 20)) + " MiB of weights";
-    } else if (need_b + reserve + (512ull << 20) > after_weights) {
-        p.why = "qwen35: 1 session(s) of " + std::to_string((long long) o.max_context) + " cells need " +
-                std::to_string((unsigned long long) (need_b >> 20)) + " MiB, " + std::to_string((unsigned long long) (after_weights >> 20)) +
-                " MiB are free; lower --max-context or --max-running";
-    } else if (o.kv_pool) {
-        // the pool's room once the workspaces are placed (dense::size_kv_pool): one conversation of the whole context beside
-        // its graphs, then the floor the slots asked hold, the floor's pages alone, beside each one's graphs
-        const uint64_t taken = copies + c.workspace + c.reserve;
-        const uint64_t room = after_weights > taken ? after_weights - taken : 0;
-        const core::KvFloorShape shape = dense::kv_floor_shape(g, o, bd, core::vmm::supported() ? core::vmm::granularity() : 0);
-        const core::KvFloorPlan one{1, o.max_context, [&](int64_t q) { return shape.plan.conv(q) + dense::kSessionGraphs; }};
-        p.why = core::kv_pool_context_refusal("", one, room);
-        std::vector<model::KvFloorLaid> laid;
-        if (p.why.empty())
-            p.why = model::plan_kv_floor(o.kv_floor, {{shape, room, room, (uint64_t) shape.plan.slots * dense::kSessionGraphs, 0}}, laid);
-        if (!laid.empty()) model::lay_kv_floor(c, laid[0]);
+    if (moe) {
+        const uint64_t blob = (uint64_t) kernels::moe::blob_bytes(g.n_embd, g.moe_ff);
+        const uint64_t slot = (blob + 255) / 256 * 256, one_each = (uint64_t) g.n_layers * slot;
+        const uint64_t res_total = reserve + ((o.kv_pool || o.vision) ? dense::pool_spare_bytes(o) : (512ull << 20));
+        const uint64_t gran = core::vmm::supported() ? core::vmm::granularity() : 0;
+        core::KvFloorShape shape = dense::kv_floor_shape(g, o, bd, gran);
+        shape.after = 2 * (uint64_t) (g.moe_experts - 1) * slot + one_each;
+        const uint64_t graphs = (o.kv_floor != 0 ? (uint64_t) shape.plan.slots : 1ull) * dense::kSessionGraphs;
+        uint64_t need = copies + c.workspace + res_total +
+                        (o.kv_pool ? shape.plan.conv(o.max_context) + graphs : (uint64_t) o.sessions * full_s);
+        if (loaded + reserve > c.free) {
+            p.why = "qwen35moe: out of device memory for " + std::to_string((unsigned long long) (loaded >> 20)) + " MiB of weights";
+        } else if (need > after_weights) {
+            p.why = "qwen35moe: --max-context " + std::to_string((long long) o.max_context) + " needs " +
+                    std::to_string((unsigned long long) (need >> 20)) + " MiB, " +
+                    std::to_string((unsigned long long) (after_weights >> 20)) + " MiB available; lower --max-context";
+        } else if (o.kv_pool) {
+            std::vector<model::KvFloorLaid> laid;
+            p.why = model::plan_kv_floor(o.kv_floor, {{shape, after_weights - need, UINT64_MAX, 0, shape.plan.conv(o.max_context)}}, laid);
+            if (!laid.empty()) need += laid[0].extra;
+        }
+        const uint64_t left = after_weights > need ? after_weights - need : 0, all = 2 * (uint64_t) g.moe_experts * slot;
+        int64_t h = left > all && one_each > 2 * slot ? (int64_t) ((left - all) / (one_each - 2 * slot)) : 0;
+        h = std::min<int64_t>(h, g.moe_experts);
+        if (req.expert_cache > 0) h = std::min<int64_t>(h, req.expert_cache / g.n_layers);
+        if (req.diag_tier_vram >= 0) h = std::min<int64_t>(h, req.diag_tier_vram);
+        if (p.why.empty() && h == 0) p.why = "qwen35moe: not enough device memory for the expert tier";
+        if (!p.why.empty()) h = 0;
+        p.experts_total = (int64_t) g.moe_experts * g.n_layers;
+        p.experts_total_bytes = blob * (uint64_t) g.moe_experts * (uint64_t) g.n_layers;
+        c.experts = c.experts_full = h * g.n_layers;
+        c.expert_bytes = (uint64_t) h * one_each;
+        c.workspace += 2 * (uint64_t) (g.moe_experts - h) * slot;
+        p.host.experts = p.experts_total - c.experts;
+        p.host.expert_bytes = blob * (uint64_t) (g.moe_experts - h) * (uint64_t) g.n_layers;
+        if (p.why.empty() && o.kv_pool) {
+            const uint64_t taken = copies + c.workspace + c.expert_bytes + c.reserve;
+            const uint64_t room = after_weights > taken ? after_weights - taken : 0;
+            const core::KvFloorPlan one{1, o.max_context, [&](int64_t q) { return shape.plan.conv(q) + dense::kSessionGraphs; }};
+            p.why = core::kv_pool_context_refusal("", one, room);
+            std::vector<model::KvFloorLaid> laid;
+            if (p.why.empty())
+                p.why = model::plan_kv_floor(o.kv_floor, {{shape, room, room, (uint64_t) shape.plan.slots * dense::kSessionGraphs, 0}}, laid);
+            if (!laid.empty()) model::lay_kv_floor(c, laid[0]);
+        }
+    } else {
+        const uint64_t need_b = dense::shared_bytes(g, o.max_context, o.sessions, o.kv_format(), o.kv_resident) +
+                                (o.kv_pool ? full_s : (uint64_t) o.sessions * full_s);
+        if (loaded + reserve > c.free) {
+            p.why = "qwen35: out of device memory for " + std::to_string((unsigned long long) (loaded >> 20)) + " MiB of weights";
+        } else if (need_b + reserve + (512ull << 20) > after_weights) {
+            p.why = "qwen35: 1 session(s) of " + std::to_string((long long) o.max_context) + " cells need " +
+                    std::to_string((unsigned long long) (need_b >> 20)) + " MiB, " + std::to_string((unsigned long long) (after_weights >> 20)) +
+                    " MiB are free; lower --max-context or --max-running";
+        } else if (o.kv_pool) {
+            const uint64_t taken = copies + c.workspace + c.reserve;
+            const uint64_t room = after_weights > taken ? after_weights - taken : 0;
+            const core::KvFloorShape shape = dense::kv_floor_shape(g, o, bd, core::vmm::supported() ? core::vmm::granularity() : 0);
+            const core::KvFloorPlan one{1, o.max_context, [&](int64_t q) { return shape.plan.conv(q) + dense::kSessionGraphs; }};
+            p.why = core::kv_pool_context_refusal("", one, room);
+            std::vector<model::KvFloorLaid> laid;
+            if (p.why.empty())
+                p.why = model::plan_kv_floor(o.kv_floor, {{shape, room, room, (uint64_t) shape.plan.slots * dense::kSessionGraphs, 0}}, laid);
+            if (!laid.empty()) model::lay_kv_floor(c, laid[0]);
+        }
     }
     p.cards.push_back(c);
     p.host.available = ask.host_available;

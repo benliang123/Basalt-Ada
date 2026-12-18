@@ -347,13 +347,16 @@ static inline void win_gdn(Model& m, SessionState& st, const Layer& L, int gi, i
 // join the BF16 residual.  `chunk`: the rows are a prompt chunk's (grouped FP4 products on m.moe), else a decode window's
 // (W4A16 tensor-core products on m.wmoe, a pair's bits the same at any count), whatever their count.
 // `shared_ready`: the event the shared expert's output is complete at (made on another stream).
-static inline void moe_apply(Model& m, const Layer& L, uint16_t* resid, const float* xn, const float* shared, int T, bool chunk, cudaStream_t s,
-               cudaEvent_t shared_ready = nullptr) {
+static inline void moe_apply(Model& m, const Layer& L, int il, uint16_t* resid, const float* xn, const float* shared,
+                             int T, bool chunk, cudaStream_t s, cudaEvent_t shared_ready = nullptr, int ffn_layers = -1) {
     namespace mmq = prefill::mmq;
     const Geometry& g = m.g;
     MoeScratch& ms = chunk ? m.moe : m.wmoe;
     const int H = g.n_embd, E = g.moe_experts, K = g.moe_used, F = g.moe_ff, ld = E + 1;
     const kernels::moe::Experts ex{L.experts, kernels::moe::blob_bytes(H, F), E, H, F};
+    const bool tier_layer = il >= 0 && m.tier_experts != nullptr;
+    const bool tier_off = tier_layer && m.tier_experts->off_card();
+    if (chunk && tier_layer) m.prompt_stage.wait_layer(il, s);
     for (int t0 = 0; t0 < T; t0 += kMoeTile) {
         const int n = std::min(kMoeTile, T - t0);
         const float* x = xn + (size_t) t0 * H;
@@ -367,8 +370,14 @@ static inline void moe_apply(Model& m, const Layer& L, uint16_t* resid, const fl
             fp4::plan_blocks(ms.bounds, E, ms.tile_off, ms.blk_off, s);
             fp4::quantize_tokens(x, n, H, H, ms.a4x, ms.gsx, s, true);
             fp4::Product p;
-            p.base = L.experts;
-            p.stride = ex.blob;
+            if (tier_layer) {
+                p.blobs = m.prompt_stage.layer_blobs(il, E);
+                p.base = nullptr;
+                p.stride = 0;
+            } else {
+                p.base = L.experts;
+                p.stride = ex.blob;
+            }
             p.blk_off = ms.blk_off;
             p.blocks = fp4::max_blocks(pairs, E);
             p.n = E;
@@ -404,17 +413,20 @@ static inline void moe_apply(Model& m, const Layer& L, uint16_t* resid, const fl
             if (shared_ready) cudaStreamWaitEvent(s, shared_ready, 0);
             kernels::moe::combine_f16(resid + (size_t) t0 * H, d.dst_f16, ms.wgt, ms.logits + E, ld, shared + (size_t) t0 * H, n, K, H, s);
         } else {
+            if (tier_off) m.tier_experts->ring(il, n, x, nullptr, ms.idx, s);
             kernels::moe_plan(ms.idx, n, K, E, L.expert_blobs, ms.ptr, ms.start, ms.n_groups, ms.dst, ms.tok, s);
             const kernels::moe::TilePlan tp{ms.ptr, ms.start, ms.n_groups, ms.dst, ms.tok, n * K};
             kernels::moe::gate_up_tile(ex, tp, x, n, ms.xh, ms.h16, s);
             kernels::moe::down_tile(ex, tp, ms.h16, ms.y, s);
+            if (tier_off) m.tier_experts->merge(il, n, ms.idx, ms.y, s);
             if (shared_ready) cudaStreamWaitEvent(s, shared_ready, 0);
             kernels::moe::combine(resid + (size_t) t0 * H, ms.y, ms.wgt, ms.logits + E, ld, shared + (size_t) t0 * H, n, K, H, s);
         }
     }
+    if (chunk && tier_layer) m.prompt_stage.release_layer(il, ffn_layers > 0 ? ffn_layers : g.n_layers, s);
 }
 
-static inline void win_ffn(Model& m, const Layer& L, int T, cudaStream_t s) {
+static inline void win_ffn(Model& m, const Layer& L, int il, int T, cudaStream_t s) {
     const Geometry& g = m.g;
     WindowScratch& b = m.ws;
     const int H = g.n_embd;
@@ -428,7 +440,7 @@ static inline void win_ffn(Model& m, const Layer& L, int T, cudaStream_t s) {
             prod(m, L.down, wact(m, b.h, L.down.type, g.n_ff, T, m.ffn_side), b.tmp, T, m.ffn_side);
         }
         cudaEventRecord(m.ffn_join, m.ffn_side);
-        moe_apply(m, L, b.x, b.xn, b.tmp, T, false, s, m.ffn_join);
+        moe_apply(m, L, il, b.x, b.xn, b.tmp, T, false, s, m.ffn_join);
         return;
     }
     const bool all_wg = on_wg(L.gate.type) && L.up.type == L.gate.type;
@@ -663,7 +675,7 @@ static inline void chunk_gdn(Model& m, SessionState& st, const Layer& L, int gi,
 }
 
 
-static inline void chunk_ffn(Model& m, const Layer& L, int T, cudaStream_t s) {
+static inline void chunk_ffn(Model& m, const Layer& L, int il, int T, cudaStream_t s, int ffn_layers = -1) {
     const Geometry& g = m.g;
     ChunkScratch& b = m.cs;
     const int H = g.n_embd;
@@ -677,7 +689,7 @@ static inline void chunk_ffn(Model& m, const Layer& L, int T, cudaStream_t s) {
         chunk_act(m, b.h, L.down.type, g.n_ff, T, s);
         gemm(m, L.down, b.tmp, T, s);
         if (L.down.scale) kernels::scale_values(b.tmp, L.down.scale, (int64_t) T * H, s);
-        moe_apply(m, L, residual(b), b.xn, b.tmp, T, true, s);
+        moe_apply(m, L, il, residual(b), b.xn, b.tmp, T, true, s, nullptr, ffn_layers);
         return;
     }
     if (all_nvfp4({&L.gate, &L.up, &L.down})) {

@@ -9,6 +9,7 @@
 #include "basalt/core/expert_map.hpp"
 #include "basalt/core/head_draws.hpp"
 #include "basalt/core/on_device.hpp"
+#include "basalt/core/tier_reports.hpp"
 #include "basalt/core/window_sync.hpp"
 #include "basalt/kernels/logprobs.hpp"
 #include "basalt/kernels/sampler.hpp"
@@ -20,6 +21,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <limits>
 
 namespace basalt::dense {
 
@@ -52,7 +54,8 @@ public:
     bool init(std::string& err);
 
     int max_window() const override {
-        return block_ || drafter_ ? std::clamp(m_.o.spec, 1, kWindow) : 1;
+        const int cap = m_.experts_off() ? kTierMaxRows : kWindow;
+        return block_ || drafter_ ? std::clamp(m_.o.spec, 1, cap) : 1;
     }
 
     bool copy_drafts() const override { return max_window() > 1; }
@@ -68,7 +71,7 @@ public:
     // session_decode.cpp
     Result decode_window(const model::DecodeRequest& r) override;
 
-    int batch_rows() const override { return m_.rows; }
+    int batch_rows() const override { return m_.experts_off() ? kTierMaxRows : m_.rows; }
     int round_rows(int slots) const override;
 
 protected:
@@ -92,9 +95,11 @@ protected:
     bool batch_forward(const model::BatchView& v, std::string& err) override;
     void batch_take(const model::BatchView& v, int i) override;
     const int32_t* batch_draw(const model::BatchView& v, int i, std::string& err) override;
+    bool batch_end(std::optional<cudaError_t> synced) override;
 
 public:
     int prefill_window_rows() const override { return m_.split || m_.prompt_split ? 0 : kChunk; }
+    int prefill_beside_rows() const override { return m_.experts_off() ? std::numeric_limits<int>::max() : 1; }
     // session_prompt.cpp
     Result prefill_chunk(const model::PrefillRequest& r) override;
 
@@ -143,6 +148,9 @@ public:
     Result row_logprobs(int row0, int n, const int32_t* picks, int top, float* out) override;
     Result copy_logits(int row, float* out) override;
     bool weight_map(int64_t& total, std::vector<uint8_t>& homes, std::vector<uint32_t>& routed) override;
+    ExpertCounts expert_counts() const override;
+    std::vector<CardExperts> experts_by_card() const override;
+    bool expert_map(int64_t& total, std::vector<uint8_t>& homes, std::vector<uint32_t>& routed) override;
     std::string info_words() const override;
     int64_t disk_min_tokens() const override { return 4096; }
 
@@ -198,6 +206,7 @@ private:
     kernels::SamplerParams sampling_{};
     core::HeadDraws draws_;        // the request's bias and the requests on the last window's head rows
     int history_len_ = 0;
+    int64_t lookups_ = 0;
     float* lp_buf_ = nullptr;
     int32_t* d_hist_ = nullptr;
     size_t d_hist_cap_ = 0;

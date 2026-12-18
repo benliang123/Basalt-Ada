@@ -94,7 +94,7 @@ void batch_body(Model& m, const BatchSeg* segs, int S) {
             const Layer& L = w.layers[(size_t) il];
             if (L.kind == Mixer::Gdn) batch_gdn(m, L, m.gdn_index[(size_t) il], gdn_floats, S, rows, max_n, s);
             else batch_attn(m, L, m.attn_index[(size_t) il], rows, total_tiles, ntl, s);
-            win_ffn(m, L, rows, s);
+            win_ffn(m, L, il, rows, s);
         }, s);
         if (m.lb > 0) return;   // the second card of a split has no head
         bool need_xn = !on_wg(w.head.type);

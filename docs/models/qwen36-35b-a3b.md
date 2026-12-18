@@ -15,7 +15,7 @@ The `qwen35moe` architecture: 40 layers (30 gated delta-net, 10 gated attention)
 
 ## Memory and cards
 
-- **Single card only:** All weights and routed experts stay resident on the main Blackwell GPU (21.1 GiB); multi-GPU (`peer` and `split`) is refused.
+- **Single card, with RAM expert offload:** Dense weights and the optional MTP drafter stay on the main Blackwell GPU, while routed experts are placed by the shared expert tier: as many as fit stay in VRAM (all of them on a 32 GB card), and the rest stay in page-locked RAM and run on the CPU pool beside the card (`--expert-cache`, `--resident-budget-gib`). Multi-GPU (`peer` and `split`) is refused.
 - **Context:** `--max-context`, default 8,192, up to 262,144 (past it with `--rope-scaling yarn --rope-scale F`). Supports `--kv fp16` (default), `--kv int8`, `--kv nvfp4` and the experimental `--kv k8v5` (9.1 KiB per position over the 10 attention layers against int8's 10.3; one card, not with `--kv-resident`).
 - **Slots:** one request runs at a time unless `--max-running N` asks for up to 64, each slot's cells and recurrent state from the
   KV pool while it holds a conversation ([running](../running.md#concurrent-requests)).
